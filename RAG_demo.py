@@ -1,0 +1,1241 @@
+# NEW CODE FROM CLAUDE
+import os
+import re
+import json
+import hashlib
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from langchain_core.documents import Document
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_chroma import Chroma
+from langchain_huggingface import HuggingFaceEmbeddings
+
+from openai import OpenAI
+
+from landing import show_landing
+from auth import show_login, logout
+from admin_db import init_db, heartbeat, record_question
+from superadmin import show_superadmin_login, show_superadmin
+from theme import (
+    apply_theme,
+    init_sidebar_state,
+    render_header,
+    render_welcome,
+    sidebar_hide_button,
+    sidebar_show_button,
+    sidebar_user_card,
+)
+
+# =========================================================
+# 1. CONFIGURATION
+# =========================================================
+
+st.set_page_config(page_title="ORBIT", page_icon="📁", layout="wide")
+
+DATA_DIR = "Data"
+CHROMA_DIR = "chroma_db"
+
+LLM_MODEL = "konektika-thinking"
+KONEKTIKA_BASE_URL = "https://konektika.web.id/v1"
+
+# Model multilingual: jauh lebih baik untuk bahasa Indonesia
+EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+# Nama collection mengikuti model, agar tidak bentrok dengan index lama
+COLLECTION_NAME = "ORBIT_" + re.sub(r"\W+", "_", EMBEDDING_MODEL.split("/")[-1])
+
+CHUNK_SIZE = 1000
+RAG_K = 8   # jumlah chunk konteks (turunkan = token & biaya lebih kecil)
+CHUNK_OVERLAP = 150
+HEADER_SCAN_ROWS = 15
+
+try:
+    api_key = st.secrets["KONEKTIKA_API_KEY"]
+except (KeyError, FileNotFoundError):
+    api_key = os.getenv("KONEKTIKA_API_KEY")
+
+if not api_key:
+    st.error("KONEKTIKA_API_KEY belum dikonfigurasi.")
+    st.stop()
+
+client = OpenAI(api_key=api_key, base_url=KONEKTIKA_BASE_URL)
+
+
+# =========================================================
+# 2. LLM HELPERS
+# =========================================================
+
+def ask_konektika(messages, response_format=None):
+    params = {"model": LLM_MODEL, "messages": messages, "stream": False}
+    if response_format:
+        params["response_format"] = response_format
+    response = client.chat.completions.create(**params)
+    return response.choices[0].message.content or ""
+
+
+def stream_konektika(messages):
+    response = client.chat.completions.create(
+        model=LLM_MODEL, messages=messages, stream=True
+    )
+    for chunk in response:
+        if not chunk.choices:
+            continue
+        content = chunk.choices[0].delta.content
+        if content:
+            yield content
+
+
+def strip_think(chunks):
+    """Buang blok <think>...</think> dari stream (model 'thinking' kadang menyertakannya di isi jawaban)."""
+    open_tag, close_tag = "<think>", "</think>"
+    buf, in_think = "", False
+
+    for piece in chunks:
+        buf += piece
+        while True:
+            if in_think:
+                end = buf.find(close_tag)
+                if end == -1:
+                    buf = buf[-(len(close_tag) - 1):]      # simpan ekor: mungkin tag terpotong
+                    break
+                buf = buf[end + len(close_tag):]
+                in_think = False
+            else:
+                start = buf.find(open_tag)
+                if start == -1:
+                    cut = len(buf)                         # tahan ekor yang bisa jadi awal "<think>"
+                    for n in range(min(len(open_tag) - 1, len(buf)), 0, -1):
+                        if open_tag.startswith(buf[-n:]):
+                            cut = len(buf) - n
+                            break
+                    if cut > 0:
+                        yield buf[:cut]
+                    buf = buf[cut:]
+                    break
+                if start > 0:
+                    yield buf[:start]
+                buf = buf[start + len(open_tag):]
+                in_think = True
+
+    if not in_think and buf:
+        yield buf
+
+
+def tee_collect(chunks, sink):
+    """Teruskan stream sambil mengumpulkan teksnya ke `sink` (list)."""
+    for piece in chunks:
+        sink.append(piece)
+        yield piece
+
+
+# =========================================================
+# 3. GENERAL HELPERS
+# =========================================================
+
+def norm_name(text):
+    """Normalisasi nama kolom: 'No. PO' -> 'nopo'."""
+    return re.sub(r"[^a-z0-9]", "", str(text).lower())
+
+
+def find_column(df, candidates):
+    wanted = {norm_name(c) for c in candidates}
+    for col in df.columns:
+        if norm_name(col) in wanted:
+            return col
+    return None
+
+
+def parse_number(value):
+    """Parse angka format Indonesia (1.500.000,50) maupun Inggris (1,500,000.50)."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return np.nan
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+
+    s = re.sub(r"[^\d,.\-]", "", str(value))
+    if not s or s in {"-", ".", ","}:
+        return np.nan
+
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):      # 1.500.000,50
+            s = s.replace(".", "").replace(",", ".")
+        else:                                 # 1,500,000.50
+            s = s.replace(",", "")
+    elif "," in s:
+        if re.fullmatch(r"-?\d+,\d{1,2}", s):  # 12,5
+            s = s.replace(",", ".")
+        else:                                  # 1,500,000
+            s = s.replace(",", "")
+    elif s.count(".") > 1 or re.fullmatch(r"-?\d{1,3}(\.\d{3})+", s):
+        s = s.replace(".", "")                 # 1.500.000
+
+    try:
+        return float(s)
+    except ValueError:
+        return np.nan
+
+
+def to_number(series):
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(series, errors="coerce")
+    return series.map(parse_number)
+
+
+def safe_df(df):
+    """Hindari error Arrow pada kolom object bertipe campuran."""
+    df = df.copy()
+    for col in df.columns:
+        # object ATAU string (pandas 3) -> teks polos; kolom tanggal/angka tidak disentuh
+        if pd.api.types.is_object_dtype(df[col]) or pd.api.types.is_string_dtype(df[col]):
+            df[col] = df[col].map(lambda v: "" if pd.isna(v) else str(v))
+    return df
+
+
+def show_df(df):
+    st.dataframe(safe_df(df), width="stretch")
+
+
+def format_value(value):
+    if isinstance(value, (pd.Timestamp,)) or hasattr(value, "strftime"):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, (float, np.floating)) and float(value).is_integer():
+        return str(int(value))
+    return str(value)
+
+
+COMBINED_NAME = "Gabungan Project (List + Periode + Schema)"
+
+
+def add_combined_dataset(excel_data):
+    """Gabungkan dataset yang punya kolom WBS agar pertanyaan lintas file bisa dijawab.
+
+    Basis  = dataset WBS dengan baris terbanyak (mis. Periode Project).
+    Lainnya digabung lewat WBS (+ AMD bila kedua sisi punya AMD dan WBS tidak unik),
+    hanya kolom yang belum ada di basis yang ditambahkan.
+    """
+    wbs_sets = {k: df for k, df in excel_data.items() if find_column(df, ["WBS"]) is not None}
+    if len(wbs_sets) < 2:
+        return dict(excel_data)
+
+    base_key = max(wbs_sets, key=lambda k: len(wbs_sets[k]))
+    combined = wbs_sets[base_key].copy()
+    base_wbs = find_column(combined, ["WBS"])
+
+    for key, other in wbs_sets.items():
+        if key == base_key:
+            continue
+        other_wbs = find_column(other, ["WBS"])
+        other = other.rename(columns={other_wbs: base_wbs})
+
+        new_cols = [c for c in other.columns if c not in combined.columns]
+        if not new_cols:
+            continue
+
+        on = [base_wbs]
+        amd_base, amd_other = find_column(combined, ["AMD"]), find_column(other, ["AMD"])
+        if amd_base and amd_other and not other[base_wbs].is_unique:
+            other = other.rename(columns={amd_other: amd_base})
+            on.append(amd_base)
+            combined[amd_base] = combined[amd_base].astype(str)
+            other[amd_base] = other[amd_base].astype(str)
+
+        right = other[on + new_cols].drop_duplicates(subset=on)
+        combined = combined.merge(right, on=on, how="left")
+
+    result = dict(excel_data)
+    result[COMBINED_NAME] = combined
+    return result
+
+
+def make_unique(columns):
+    seen, result = {}, []
+    for col in columns:
+        if col in seen:
+            seen[col] += 1
+            result.append(f"{col}_{seen[col]}")
+        else:
+            seen[col] = 0
+            result.append(col)
+    return result
+
+
+# =========================================================
+# 4. LOAD PDF & EXCEL
+# =========================================================
+
+def list_data_files():
+    files = []
+    if not os.path.exists(DATA_DIR):
+        return files
+    for root, _, names in os.walk(DATA_DIR):
+        for name in names:
+            if name.startswith("~$"):
+                continue
+            if name.lower().endswith((".pdf", ".xlsx", ".xls")):
+                files.append(os.path.join(root, name))
+    return sorted(files)
+
+
+def get_files_signature():
+    """Signature berubah jika file ditambah / diubah -> cache otomatis refresh."""
+    return tuple(
+        (f, os.path.getmtime(f), os.path.getsize(f)) for f in list_data_files()
+    )
+
+
+def detect_header_row(raw):
+    """Cari baris header: baris pertama dengan jumlah sel terisi mendekati maksimum."""
+    top = raw.head(HEADER_SCAN_ROWS)
+    counts = top.notna().sum(axis=1)
+    if counts.empty or counts.max() == 0:
+        return None
+    threshold = max(2, int(counts.max() * 0.6))
+    for pos, cnt in enumerate(counts):
+        if cnt >= threshold:
+            return pos
+    return int(counts.values.argmax())
+
+
+def clean_excel_sheet(raw):
+    header_pos = detect_header_row(raw)
+    if header_pos is None:
+        return None
+
+    header = [
+        " ".join(str(v).split()) if pd.notna(v) else ""
+        for v in raw.iloc[header_pos]
+    ]
+    df = raw.iloc[header_pos + 1:].copy()   # index asli = nomor baris Excel - 1
+    df.columns = header
+
+    # buang kolom tanpa nama & kosong
+    keep = [
+        i for i, c in enumerate(df.columns)
+        if c != "" or df.iloc[:, i].notna().any()
+    ]
+    df = df.iloc[:, keep]
+    df.columns = make_unique(
+        [c if c != "" else f"Kolom {i + 1}" for i, c in enumerate(df.columns)]
+    )
+
+    df = df.dropna(how="all").dropna(axis=1, how="all")
+
+    # Kenali tipe asli: tanggal -> datetime, angka -> float/int
+    df = df.infer_objects()
+
+    # Kolom bertipe campuran (mis. AMD: 0, 'I', 'XVI', 'PK 2') -> teks seragam
+    for col in df.columns:
+        if df[col].dtype == object:
+            values = df[col].dropna()
+            kinds = {type(v) for v in values}
+            if any(k is str for k in kinds) and len(kinds) > 1:
+                df[col] = df[col].map(
+                    lambda v: v if pd.isna(v)
+                    else (str(int(v)) if isinstance(v, (int, float)) and float(v).is_integer() else str(v)).strip()
+                )
+
+    po_col = find_column(df, ["No PO", "Nomor PO", "PO Number", "PO"])
+    if po_col is not None:
+        df[po_col] = (
+            df[po_col].astype("string")
+            .str.replace(r"\.0$", "", regex=True)
+            .str.strip()
+        )
+
+    for col in df.columns:
+        if str(col).strip().upper() in {"MATERIAL", "LABOUR", "TOTAL"}:
+            df[col] = to_number(df[col])
+
+    return df
+
+
+@st.cache_data(show_spinner=False)
+def load_all_data(signature):
+    pdf_docs, excel_data, report = [], {}, []
+    pdf_files, excel_files = [], []
+
+    for file_path in [item[0] for item in signature]:
+        file_name = os.path.basename(file_path)
+
+        # ---------------- PDF ----------------
+        if file_path.lower().endswith(".pdf"):
+            pdf_files.append(file_path)
+            try:
+                pages = PyPDFLoader(file_path).load()
+                empty = 0
+                for doc in pages:
+                    doc.metadata["file_type"] = "PDF"
+                    doc.metadata["source"] = file_name
+                    if doc.page_content.strip():
+                        pdf_docs.append(doc)
+                    else:
+                        empty += 1
+                status = "OK" if not empty else f"OK ({empty} halaman tanpa teks / scan)"
+                report.append({
+                    "File": file_name, "Bagian": f"{len(pages)} halaman",
+                    "Baris": "-", "Status": status
+                })
+            except Exception as e:
+                report.append({
+                    "File": file_name, "Bagian": "-", "Baris": "-",
+                    "Status": f"GAGAL: {e}"
+                })
+
+        # ---------------- EXCEL ----------------
+        else:
+            excel_files.append(file_path)
+            try:
+                sheets = pd.read_excel(
+                    file_path, sheet_name=None, header=None, dtype=object
+                )
+            except Exception as e:
+                report.append({
+                    "File": file_name, "Bagian": "-", "Baris": "-",
+                    "Status": f"GAGAL: {e}"
+                })
+                continue
+
+            for sheet_name, raw in sheets.items():
+                try:
+                    df = clean_excel_sheet(raw)
+                    if df is None or df.empty:
+                        report.append({
+                            "File": file_name, "Bagian": str(sheet_name),
+                            "Baris": 0, "Status": "Sheet kosong"
+                        })
+                        continue
+                    excel_data[f"{file_name} | {sheet_name}"] = df
+                    report.append({
+                        "File": file_name, "Bagian": str(sheet_name),
+                        "Baris": len(df), "Status": "OK"
+                    })
+                except Exception as e:
+                    report.append({
+                        "File": file_name, "Bagian": str(sheet_name),
+                        "Baris": "-", "Status": f"GAGAL: {e}"
+                    })
+
+    return pdf_docs, excel_data, pdf_files, excel_files, report
+
+
+# =========================================================
+# 5. RAG: DOCUMENTS, CHUNKS, VECTORSTORE
+# =========================================================
+
+def excel_to_documents(excel_data):
+    documents = []
+    for dataset_key, df in excel_data.items():
+        file_name, sheet_name = dataset_key.split(" | ", 1)
+
+        for index, row in df.iterrows():
+            parts = [
+                f"{col}: {format_value(val)}"
+                for col, val in row.items() if pd.notna(val)
+            ]
+            if not parts:
+                continue
+
+            excel_row = int(index) + 1   # index asli raw 0-based -> baris Excel
+            content = (
+                f"File Excel: {file_name}\n"
+                f"Sheet: {sheet_name}\n"
+                f"Baris Excel: {excel_row}\n" + "\n".join(parts)
+            )
+            documents.append(Document(
+                page_content=content,
+                metadata={
+                    "source": file_name, "file_type": "Excel",
+                    "sheet": str(sheet_name), "row": excel_row,
+                },
+            ))
+    return documents
+
+
+def create_chunks(pdf_docs, excel_docs):
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP
+    )
+    # Hanya PDF yang dipecah; satu baris Excel = satu dokumen utuh
+    return splitter.split_documents(pdf_docs) + excel_docs
+
+
+@st.cache_resource(show_spinner=False)
+def get_vectorstore():
+    embeddings = HuggingFaceEmbeddings(
+        model_name=EMBEDDING_MODEL,
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True},
+    )
+    return Chroma(
+        collection_name=COLLECTION_NAME,
+        embedding_function=embeddings,
+        persist_directory=CHROMA_DIR,
+    )
+
+
+def create_document_id(doc):
+    content = json.dumps(doc.metadata, sort_keys=True, ensure_ascii=False) + doc.page_content
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+@st.cache_resource(show_spinner="Mengindeks dokumen (hanya saat file berubah)...")
+def sync_index(signature):
+    pdf_docs, excel_data, *_ = load_all_data(signature)
+    chunks = create_chunks(pdf_docs, excel_to_documents(excel_data))
+    vs = get_vectorstore()
+
+    wanted = {}
+    for doc in chunks:
+        wanted.setdefault(create_document_id(doc), doc)
+
+    existing = set(vs.get(include=[])["ids"])
+
+    stale = list(existing - set(wanted))
+    for i in range(0, len(stale), 500):
+        vs.delete(ids=stale[i:i + 500])
+
+    new_ids = [i for i in wanted if i not in existing]
+    for i in range(0, len(new_ids), 256):
+        batch = new_ids[i:i + 256]
+        vs.add_documents(documents=[wanted[b] for b in batch], ids=batch)
+
+    return {"chunks": len(wanted), "new": len(new_ids), "removed": len(stale)}
+
+
+def retrieve_documents(vectorstore, query, k=15):
+    retriever = vectorstore.as_retriever(
+        search_type="mmr",
+        search_kwargs={"k": k, "fetch_k": 60, "lambda_mult": 0.7},
+    )
+    results = retriever.invoke(query)
+
+    context = []
+    for doc in results:
+        m = doc.metadata
+        if m.get("file_type") == "Excel":
+            info = f"File: {m.get('source')} | Sheet: {m.get('sheet')} | Baris: {m.get('row')}"
+        else:
+            page = m.get("page")
+            page = page + 1 if isinstance(page, int) else "-"
+            info = f"File: {m.get('source')} | Halaman: {page}"
+        context.append(f"{info}\n{doc.page_content}")
+
+    return "\n\n".join(context), results
+
+
+def format_sources(docs):
+    seen, lines = set(), []
+    for doc in docs:
+        m = doc.metadata
+        if m.get("file_type") == "Excel":
+            key = ("Excel", m.get("source"), m.get("sheet"), m.get("row"))
+            text = f"📊 {m.get('source')} | Sheet {m.get('sheet')} | Baris {m.get('row')}"
+        else:
+            page = m.get("page")
+            page = page + 1 if isinstance(page, int) else "-"
+            key = ("PDF", m.get("source"), page)
+            text = f"📄 {m.get('source')} | Halaman {page}"
+        if key not in seen:
+            seen.add(key)
+            lines.append(f"- {text}")
+    return "\n".join(lines)
+
+
+# =========================================================
+# 6. ANALYSIS PLAN (LLM -> JSON)
+# =========================================================
+
+def extract_json(text):
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
+    text = re.sub(r"```(?:json)?", "", text)
+    match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    if not match:
+        raise ValueError("Respons LLM tidak berisi JSON.")
+    return json.loads(match.group(0))
+
+
+def create_analysis_plan(question, excel_data):
+    dataset_information = []
+    for dataset_key, df in excel_data.items():
+        sample = df.head(2).fillna("").astype(str)
+        dataset_information.append({
+            "dataset": dataset_key,
+            "columns": list(df.columns),
+            "sample_data": sample.to_dict(orient="records"),
+        })
+
+    prompt = f"""
+Anda adalah asisten admin dan data analyst.
+
+Tentukan apakah pertanyaan pengguna membutuhkan:
+- excel: analisis menggunakan Pandas
+- document: pencarian dokumen menggunakan RAG
+- both: membutuhkan Excel dan dokumen
+
+Tanggal hari ini: {pd.Timestamp.today().strftime("%Y-%m-%d")}
+
+Data Excel yang tersedia:
+{json.dumps(dataset_information, ensure_ascii=False, default=str)}
+
+Catatan relasi data:
+- Dataset yang punya kolom WBS saling berelasi lewat WBS (satu WBS = satu project).
+- Satu WBS bisa punya beberapa baris (amandemen/periode), jadi untuk menghitung
+  jumlah PROJECT gunakan nunique / groupby_nunique pada kolom WBS, bukan count_rows.
+- Jika pertanyaan membutuhkan kolom dari beberapa file sekaligus (mis. Region + periode
+  kontrak + skema tarif), gunakan dataset "{COMBINED_NAME}".
+- Kolom tanggal dapat difilter dengan operator gt/gte/lt/lte/equals, nilai format YYYY-MM-DD
+  atau "today". Kontrak aktif = Start Period <= hari ini dan End Period >= hari ini.
+
+Pertanyaan pengguna:
+{question}
+
+Buat rencana operasi Excel jika diperlukan. Jangan membuat kode Python.
+
+Gunakan JSON dengan format:
+
+{{
+    "source": "excel",
+    "dataset": "nama dataset yang dipilih",
+    "task": "sum",
+    "column": "nama kolom",
+    "group_by": [],
+    "filters": [{{"column": "nama kolom", "operator": "contains", "value": "teks"}}],
+    "sort_by": null,
+    "ascending": false,
+    "top_n": 10
+}}
+
+Pilihan source: excel, document, both
+Pilihan task: sum, mean, count, count_rows, min, max,
+groupby_sum, groupby_mean, groupby_count, nunique, groupby_nunique,
+top_n, describe, list
+Operator filter: contains, equals, not_equals, gt, gte, lt, lte
+
+Aturan:
+1. Gunakan dataset dan kolom yang tersedia (nama persis seperti di data).
+2. Total nilai menggunakan sum.
+3. Jumlah baris menggunakan count_rows.
+4. Rekap kategori menggunakan groupby_sum atau groupby_count.
+5. Nilai tertinggi menggunakan top_n.
+6. Jika tidak berkaitan dengan Excel, gunakan document.
+7. Jika membutuhkan Excel dan PDF, gunakan both.
+8. Jangan mengarang nama kolom.
+9. Keluarkan JSON valid saja.
+"""
+    messages = [{"role": "user", "content": prompt}]
+
+    raw = ask_konektika(messages)   # SATU panggilan LLM, tanpa retry
+
+    return extract_json(raw)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def cached_plan(question, signature):
+    """Pertanyaan yang sama + data yang sama -> tidak memanggil LLM lagi."""
+    data = add_combined_dataset(load_all_data(signature)[1])
+    return create_analysis_plan(question.strip(), data)
+
+
+def resolve_dataset(plan, excel_data):
+    name = plan.get("dataset")
+    if name in excel_data:
+        return name
+    if name:
+        for key in excel_data:
+            if str(name).lower() in key.lower() or key.lower() in str(name).lower():
+                return key
+    if len(excel_data) == 1:
+        return next(iter(excel_data))
+    return None
+
+
+# =========================================================
+# 7. EXECUTE PANDAS PLAN
+# =========================================================
+
+def analyze_excel(plan, excel_data):
+    dataset_key = resolve_dataset(plan, excel_data)
+    if dataset_key is None:
+        return None, None, "Dataset Excel tidak ditemukan."
+
+    df = excel_data[dataset_key].copy()
+
+    def get_valid_column(column):
+        if column is None:
+            return None
+        for valid in df.columns:
+            if str(valid).lower() == str(column).lower() or norm_name(valid) == norm_name(column):
+                return valid
+        raise ValueError(f"Kolom '{column}' tidak ditemukan.")
+
+    # ---------- FILTERS ----------
+    for cond in plan.get("filters") or []:
+        column = get_valid_column(cond.get("column"))
+        operator = cond.get("operator")
+        value = cond.get("value")
+
+        if operator not in {"contains", "equals", "not_equals", "gt", "gte", "lt", "lte"}:
+            raise ValueError("Operator filter tidak valid.")
+
+        series = df[column]
+
+        if pd.api.types.is_datetime64_any_dtype(series) and operator in {
+            "equals", "not_equals", "gt", "gte", "lt", "lte"
+        }:
+            target = (
+                pd.Timestamp.today().normalize()
+                if str(value).strip().lower() in {"today", "hari ini", "sekarang"}
+                else pd.to_datetime(str(value), errors="coerce")
+            )
+            if pd.isna(target):
+                raise ValueError(f"Nilai tanggal '{value}' tidak valid.")
+            mask = {
+                "equals": series == target,
+                "not_equals": series != target,
+                "gt": series > target,
+                "gte": series >= target,
+                "lt": series < target,
+                "lte": series <= target,
+            }[operator]
+            df = df[mask.fillna(False)]
+            continue
+
+        if operator == "contains":
+            mask = series.astype(str).str.contains(str(value), case=False, na=False, regex=False)
+        elif operator == "equals":
+            mask = series.astype(str).str.lower() == str(value).lower()
+        elif operator == "not_equals":
+            mask = series.astype(str).str.lower() != str(value).lower()
+        else:
+            numeric_series = to_number(series)
+            numeric_value = parse_number(value)
+            if pd.isna(numeric_value):
+                raise ValueError("Nilai filter numerik tidak valid.")
+            mask = {
+                "gt": numeric_series > numeric_value,
+                "gte": numeric_series >= numeric_value,
+                "lt": numeric_series < numeric_value,
+                "lte": numeric_series <= numeric_value,
+            }[operator]
+
+        df = df[mask.fillna(False)]
+
+    # ---------- TASK ----------
+    task = plan.get("task")
+    column = get_valid_column(plan.get("column"))
+
+    if task == "count_rows":
+        result = pd.DataFrame({"Keterangan": ["Jumlah baris"], "Hasil": [len(df)]})
+
+    elif task == "count":
+        if column is None:
+            raise ValueError("Kolom untuk count belum ditentukan.")
+        result = pd.DataFrame({
+            "Keterangan": [f"Jumlah data {column}"], "Hasil": [int(df[column].count())]
+        })
+
+    elif task == "nunique":
+        if column is None:
+            raise ValueError("Kolom untuk nunique belum ditentukan.")
+        result = pd.DataFrame({
+            "Keterangan": [f"Jumlah unik {column}"], "Hasil": [int(df[column].nunique())]
+        })
+
+    elif task == "groupby_nunique":
+        group_columns = [get_valid_column(c) for c in plan.get("group_by") or []]
+        if not group_columns or column is None:
+            raise ValueError("Kolom pengelompokan/nilai belum ditentukan.")
+        result = (
+            df.groupby(group_columns, dropna=False)[column]
+            .nunique().reset_index(name=f"Jumlah unik {column}")
+        )
+
+    elif task in {"sum", "mean", "min", "max"}:
+        if column is None:
+            raise ValueError("Kolom analisis belum ditentukan.")
+        numeric = (
+            df[column] if pd.api.types.is_datetime64_any_dtype(df[column]) else to_number(df[column])
+        )
+        value = getattr(numeric, task)()
+        result = pd.DataFrame({
+            "Keterangan": [f"{task.upper()} - {column}"], "Hasil": [value]
+        })
+
+    elif task in {"groupby_sum", "groupby_mean", "groupby_count"}:
+        group_columns = [get_valid_column(c) for c in plan.get("group_by") or []]
+        if not group_columns:
+            raise ValueError("Kolom pengelompokan belum ditentukan.")
+
+        if task == "groupby_count":
+            result = df.groupby(group_columns, dropna=False).size().reset_index(name="Jumlah Data")
+        else:
+            if column is None:
+                raise ValueError("Kolom nilai belum ditentukan.")
+            df[column] = to_number(df[column])
+            grouped = df.groupby(group_columns, dropna=False)[column]
+            result = (grouped.sum() if task == "groupby_sum" else grouped.mean()).reset_index()
+
+    elif task == "top_n":
+        if column is None:
+            raise ValueError("Kolom ranking belum ditentukan.")
+        df[column] = to_number(df[column])
+        try:
+            top_n = max(1, min(int(plan.get("top_n") or 10), 100))
+        except (TypeError, ValueError):
+            top_n = 10
+        result = df.sort_values(
+            by=column, ascending=bool(plan.get("ascending", False))
+        ).head(top_n)
+
+    elif task == "describe":
+        result = df.describe(include="all").reset_index()
+
+    elif task == "list":
+        result = df.head(100)
+
+    else:
+        raise ValueError(f"Jenis analisis '{task}' belum didukung.")
+
+    return result, dataset_key, None
+
+
+# =========================================================
+# 8. ANSWER GENERATION
+# =========================================================
+
+def generate_answer(question, context):
+    prompt = f"""
+Anda adalah ORBIT, asisten admin dokumen.
+
+Jawab pertanyaan berdasarkan konteks dokumen berikut.
+
+Aturan:
+- Gunakan bahasa Indonesia.
+- Jawab dengan jelas dan profesional.
+- Jangan mengarang informasi.
+- Jika informasi tidak ditemukan, katakan tidak ditemukan.
+- Sebutkan nama file dan halaman jika tersedia.
+
+Konteks:
+{context}
+
+Pertanyaan:
+{question}
+"""
+    return stream_konektika([{"role": "user", "content": prompt}])
+
+
+def summarize_excel_result(dataset_key, result):
+    """Ringkasan deterministik (tanpa LLM, 0 kredit)."""
+    def fmt(v):
+        if isinstance(v, (float, np.floating)):
+            return f"{v:,.2f}".rstrip("0").rstrip(".")
+        if isinstance(v, (int, np.integer)):
+            return f"{v:,}"
+        return str(v)
+
+    if {"Keterangan", "Hasil"} <= set(result.columns) and len(result) == 1:
+        text = f"**{result.iloc[0]['Keterangan']}: {fmt(result.iloc[0]['Hasil'])}**"
+    else:
+        text = f"Ditemukan **{len(result)} baris** hasil analisis."
+    return text + f"\n\n_Sumber: {dataset_key}_"
+
+def summarize_excel_result_ai(question, dataset_key, result):
+    """
+    AI membaca hasil analisis Pandas dan membuat interpretasi.
+    Data asli tetap dihitung oleh Pandas.
+    """
+
+    # Maksimal 100 baris dikirim ke AI
+    preview = result.head(100)
+
+    data_text = preview.to_string(index=False)
+
+    truncated = len(result) > len(preview)
+
+    prompt = f"""
+    Anda adalah ORBIT, Senior Data Analyst dan Business Intelligence Assistant.
+
+    Tugas Anda adalah menjelaskan hasil analisis Excel yang telah dihitung
+    oleh Pandas.
+
+    Pertanyaan pengguna:
+    {question}
+
+    Dataset:
+    {dataset_key}
+
+    Jumlah baris hasil analisis:
+    {len(result)}
+
+    Kolom:
+    {list(result.columns)}
+
+    Data hasil analisis:
+    {data_text}
+
+    Aturan:
+    1. Gunakan bahasa Indonesia profesional.
+    2. Berikan ringkasan yang langsung menjawab pertanyaan.
+    3. Jelaskan temuan penting dari data.
+    4. Berikan insight apabila memang didukung data.
+    5. Jangan mengarang angka atau informasi.
+    6. Jangan menghitung ulang atau mengubah hasil Pandas.
+    7. Jika data yang diberikan hanya sebagian, jelaskan keterbatasannya.
+    8. Hindari pengulangan seluruh isi tabel.
+    9. Akhiri dengan kesimpulan singkat.
+    10. Gunakan Markdown agar mudah dibaca.
+
+    Buat jawaban yang informatif, ringkas, dan profesional.
+    """
+
+    return ask_konektika([
+        {"role": "user", "content": prompt}
+    ])
+
+
+
+# =========================================================
+# 9. PO SEARCH
+# =========================================================
+
+def search_po(po_number, excel_data):
+    target = re.sub(r"\D", "", str(po_number))
+    results = []
+
+    for dataset_key, df in excel_data.items():
+        po_col = find_column(df, ["No PO", "Nomor PO", "PO Number", "PO"])
+        if po_col is None:
+            continue
+
+        normalized = (
+            df[po_col].astype("string")
+            .str.replace(r"\.0$", "", regex=True)
+            .str.replace(r"\D", "", regex=True)
+        )
+        matched = df[normalized == target]
+
+        if not matched.empty:
+            matched = matched.copy()
+            matched["Source Excel"] = dataset_key
+            results.append(matched)
+
+    if not results:
+        return None
+    return pd.concat(results, ignore_index=True)
+
+
+# =========================================================
+# 10. LOAD DATA & INDEX
+# =========================================================
+
+# ---------- LANDING PAGE ----------
+def warm_up():
+    """Muat data, index, dan model embedding selagi pengguna membaca landing page.
+    Hasilnya masuk cache, sehingga setelah klik Mulai aplikasi langsung tampil."""
+    try:
+        sig = get_files_signature()
+        load_all_data(sig)
+        sync_index(sig)
+        get_vectorstore()
+    except Exception:
+        pass   # kegagalan akan ditampilkan saat aplikasi utama berjalan
+
+
+def stop_with_warm_up():
+    with st.spinner("⏳ Menyiapkan ORBIT di latar belakang..."):
+        warm_up()
+    st.stop()
+
+
+# Database monitoring dibuat otomatis saat aplikasi mulai.
+init_db()
+
+# Portal Superadmin memiliki login terpisah dari login user biasa.
+if st.session_state.get("portal") == "admin":
+    if not st.session_state.get("superadmin_authenticated", False):
+        show_superadmin_login()
+        st.stop()
+    show_superadmin()
+    st.stop()
+
+# Alur user: Landing Page -> Login User -> App ORBIT
+if not st.session_state.get("started", False):
+    show_landing()
+    stop_with_warm_up()
+
+if not st.session_state.get("authenticated", False):
+    show_login()
+    stop_with_warm_up()
+
+heartbeat(st.session_state.get("session_id"))
+
+# ---------- TEMA, BANNER, SIDEBAR ----------
+init_sidebar_state()
+apply_theme(st.session_state.sidebar_open)
+if not st.session_state.sidebar_open:
+    sidebar_show_button()
+
+username = st.session_state.get("username", "")
+render_header(username)
+
+signature = get_files_signature()
+
+with st.spinner("Membaca dokumen PDF & Excel..."):
+    pdf_docs, excel_data, pdf_files, excel_files, load_report = load_all_data(signature)
+
+analysis_data = add_combined_dataset(excel_data)   # raw + gabungan (untuk Pandas)
+index_info = sync_index(signature)
+vectorstore = get_vectorstore()
+
+# =========================================================
+# 11. SIDEBAR
+# =========================================================
+
+sidebar_user_card(username)
+sidebar_hide_button()
+
+if st.sidebar.button("🚪 Logout", width="stretch"):
+    logout()
+    st.rerun()
+
+if st.sidebar.button("🏠 Kembali ke Beranda", width="stretch"):
+    logout()
+    st.session_state.started = False
+    st.rerun()
+
+st.sidebar.header("📊 Document Information")
+st.sidebar.metric("Total PDF", len(pdf_files))
+st.sidebar.metric("Total Excel", len(excel_files))
+st.sidebar.metric("Total PDF Pages (berisi teks)", len(pdf_docs))
+st.sidebar.metric("Total Excel Rows", sum(len(df) for df in excel_data.values()))
+st.sidebar.metric("Total RAG Chunks", index_info["chunks"])
+
+# with st.sidebar.expander("📋 Laporan Pembacaan File", expanded=False):
+#     if load_report:
+#         st.dataframe(pd.DataFrame(load_report).astype(str), width="stretch")
+#     else:
+#         st.write(f"Tidak ada file di folder '{DATA_DIR}'.")
+
+# =========================================================
+# 12. CHAT
+# =========================================================
+
+EXAMPLE_QUESTIONS = [
+    "Analisa project per Region",
+    "Project mana saja yang berakhir pada tahun 2027?",
+    "Detail Rp/kWh untuk project Tarakan Tersebar",
+    "Rincian Project TU / Trakindo Utama",
+]
+
+MAX_TABLE_ROWS = 200
+
+
+def table_part(df, title, source=None):
+    """Bagian pesan berisi tabel (disimpan sebagai records agar bisa dirender ulang dari riwayat)."""
+    caption = f"Sumber: {source}" if source else ""
+    if len(df) > MAX_TABLE_ROWS:
+        caption = (caption + " · " if caption else "") + f"Menampilkan {MAX_TABLE_ROWS} dari {len(df)} baris"
+    return {
+        "kind": "table",
+        "title": title,
+        "rows": safe_df(df).head(MAX_TABLE_ROWS).to_dict(orient="records"),
+        "caption": caption,
+    }
+
+
+def render_parts(parts):
+    """Tampilkan bagian-bagian pesan (dipakai untuk riwayat maupun jawaban yang sedang dibuat)."""
+    for part in parts:
+        kind = part["kind"]
+        if kind == "md":
+            st.markdown(part["text"])
+        elif kind == "success":
+            st.success(part["text"])
+        elif kind == "notice":
+            st.caption(part["text"])
+        elif kind == "table":
+            if part.get("title"):
+                st.markdown(f"### {part['title']}")
+            show_df(pd.DataFrame(part["rows"]))
+            if part.get("caption"):
+                st.caption(part["caption"])
+        elif kind == "sources":
+            with st.expander("Sumber dokumen"):
+                st.markdown(part["text"])
+
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+# chat_input dipanggil lebih dulu agar status "chat kosong" akurat (posisinya tetap di bawah layar)
+user_query = st.chat_input("Tanyakan ORBIT....") or st.session_state.pop("pending_query", None)
+
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        if "parts" in message:
+            render_parts(message["parts"])
+        else:  # format riwayat lama
+            st.markdown(message.get("content", ""))
+            if message.get("table"):
+                show_df(pd.DataFrame(message["table"]))
+            if message.get("sources"):
+                with st.expander("Sumber dokumen"):
+                    st.markdown(message["sources"])
+
+if not st.session_state.messages and not user_query:
+    clicked_example = render_welcome(EXAMPLE_QUESTIONS)
+    if clicked_example:
+        st.session_state.pending_query = clicked_example
+        st.rerun()
+
+if user_query:
+    st.session_state.messages.append(
+        {"role": "user", "parts": [{"kind": "md", "text": user_query}]}
+    )
+    with st.chat_message("user"):
+        st.markdown(user_query)
+
+    with st.chat_message("assistant"):
+        parts = []
+
+        def emit(part):
+            parts.append(part)
+            render_parts([part])
+
+        status = st.status("🔎 Memahami pertanyaan...", expanded=False)
+
+        question_status = "success"
+        try:
+            handled = False
+            has_answer = False
+
+            # ---------- DIRECT PO SEARCH ----------
+            po_match = re.search(r"(?<!\d)\d{10}(?!\d)", user_query)
+
+            if po_match and excel_data:
+                status.update(label="🔎 Mencari nomor PO di data Excel...")
+                po_number = po_match.group(0)
+                po_result = search_po(po_number, excel_data)
+
+                if po_result is not None:
+                    emit(table_part(po_result, "📊 Hasil Pencarian PO"))
+
+                    total_col = find_column(po_result, ["TOTAL"])
+                    text = f"PO **{po_number}** ditemukan ({len(po_result)} baris)."
+                    if total_col is not None:
+                        text += f"\n\n**Total nilai PO: Rp {po_result[total_col].sum():,.0f}**"
+                    emit({"kind": "success", "text": text})
+                    handled = True
+                # jika tidak ada di Excel -> lanjut ke pencarian dokumen (PDF)
+
+            # ---------- PLAN ----------
+            if not handled:
+                plan, source_type = {}, "document"
+
+                if excel_data:
+                    try:
+                        status.update(label="🔎 Memahami pertanyaan...")
+                        plan = cached_plan(user_query, signature)
+                        source_type = plan.get("source", "document")
+                        if source_type not in {"excel", "document", "both"}:
+                            source_type = "document"
+                    except Exception as e:
+                        emit({"kind": "notice", "text": f"⚠️ Rencana analisis gagal ({e}); memakai pencarian dokumen."})
+                        plan, source_type = {}, "document"
+
+                    # ---------- EXCEL ----------
+                    run_document = source_type in {"document", "both"}
+
+                    if source_type in {"excel", "both"}:
+                        status.update(label="📊 Menganalisis data Excel dengan Pandas...")
+
+                        try:
+                            result_table, dataset_used, error = analyze_excel(
+                                plan, analysis_data
+                            )
+                        except Exception as e:
+                            result_table, dataset_used, error = None, None, str(e)
+
+                        if error:
+                            emit({
+                                "kind": "notice",
+                                "text": f"⚠️ Analisis Excel gagal: {error}"
+                            })
+                            run_document = True
+                        else:
+                            # 1. Generate jawaban menggunakan logika AI versi lama
+                            status.update(label="🧠 Menyusun jawaban analisis Excel...")
+
+                            answer = summarize_excel_result_ai(
+                                user_query,
+                                dataset_used,
+                                result_table
+                            )
+
+                            # 2. Tampilkan jawaban AI menggunakan UI baru
+                            emit({
+                                "kind": "md",
+                                "text": answer
+                            })
+
+                            # 3. Tampilkan tabel menggunakan komponen UI baru
+                            emit(
+                                table_part(
+                                    result_table,
+                                    "📊 Hasil Analisis Excel",
+                                    dataset_used
+                                )
+                            )
+
+                            has_answer = True
+
+
+                # ---------- DOCUMENT / RAG ----------
+                if run_document:
+                    status.update(label="📄 Mencari informasi di dokumen PDF & Excel...")
+                    context, source_docs = retrieve_documents(vectorstore, user_query, k=RAG_K)
+
+                    if has_answer:
+                        emit({"kind": "md", "text": "### 📄 Informasi dari Dokumen"})
+
+                    status.update(label="✍️ Menyusun jawaban dari dokumen (mohon tunggu)...")
+                    doc_chunks = []
+                    try:
+                        st.write_stream(tee_collect(
+                            # strip_think(generate_answer(user_query, context)), 
+                            generate_answer(user_query, context),
+                            doc_chunks
+                        ))
+                    except Exception as e:
+                        emit({"kind": "notice", "text": f"⚠️ Jawaban dokumen terhenti ({e})."})
+
+                    doc_text = "".join(doc_chunks).strip()
+                    if doc_text:
+                        parts.append({"kind": "md", "text": doc_text})
+                    else:
+                        emit({"kind": "notice", "text": "⚠️ AI tidak mengembalikan jawaban untuk pertanyaan ini."})
+
+                    sources_text = format_sources(source_docs)
+                    if sources_text:
+                        emit({"kind": "sources", "text": sources_text})
+
+            status.update(label="✅ Selesai", state="complete", expanded=False)
+            st.session_state.messages.append({"role": "assistant", "parts": parts})
+
+        except Exception as e:
+            question_status = "error"
+            error_message = f"Terjadi kesalahan: {e}"
+            status.update(label="❌ Terjadi kesalahan", state="error", expanded=False)
+            st.error(error_message)
+            parts.append({"kind": "md", "text": error_message})
+            st.session_state.messages.append({"role": "assistant", "parts": parts})
+
+        # Satu catatan per pertanyaan user; isi pertanyaan disimpan untuk audit internal.
+        try:
+            record_question(username, st.session_state.get("session_id"), user_query, question_status)
+        except Exception:
+            pass  # kegagalan logging tidak boleh menghentikan fitur chat

@@ -1,0 +1,8 @@
+streamlit_env/
+.streamlit/secrets.toml
+chroma_db/
+.venv//
+__pycache__/
+orbit_admin.db
+  orbit_admin.db-shm
+  orbit_admin.db-wal
